@@ -5,6 +5,8 @@
 #include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/kernels/cpu/neon.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -19,8 +21,9 @@
 namespace basalt::core::verify_detail {
 
 #if defined(BASALT_ARCH_X86)
-// layer `c.layer`'s router rows [e0, e1) on the job's tokens
-BASALT_TARGET_AVX2_FMA_F16C void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
+// layer `c.layer`'s router rows [e0, e1) on the job's tokens — the AVX2/FMA/F16C form, run only when
+// cpu_avx2_ok() says the CPU has them (the dispatcher below picks it or the scalar form at run time)
+BASALT_TARGET_AVX2_FMA_F16C static void warm_logits_avx2(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
     const int NB = c.n_embd / 32, pt = c.n_tok;
     const uint8_t* R = c.rq.data() + (size_t) c.layer * c.n_expert * (c.n_embd / 2);
     const float* S = c.rs.data() + (size_t) c.layer * c.n_expert * NB;
@@ -56,8 +59,8 @@ BASALT_TARGET_AVX2_FMA_F16C void warm_logits(CpuWarm& c, int e0, int e1, const s
     }
 }
 #else
-// layer `c.layer`'s router rows [e0, e1) on the job's tokens
-void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
+// layer `c.layer`'s router rows [e0, e1) on the job's tokens — the NEON form
+static void warm_logits_neon(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
     const int NB = c.n_embd / 32, pt = c.n_tok;
     const uint8_t* R = c.rq.data() + (size_t) c.layer * c.n_expert * (c.n_embd / 2);
     const float* S = c.rs.data() + (size_t) c.layer * c.n_expert * NB;
@@ -71,6 +74,52 @@ void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
     }
 }
 #endif
+
+// layer `c.layer`'s router rows [e0, e1) on the job's tokens — the portable scalar form (the same layouts as the
+// vector kernels above: Q4 nibble rows, one fp32 scale per 32 values; block_q8_1 activations, 36 bytes a block:
+// half d, half s, 32 x int8 starting at +4). A prediction only, so the lane order need not match the vector one.
+[[maybe_unused]] static void warm_logits_scalar(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
+    const int NB = c.n_embd / 32, pt = c.n_tok;
+    const uint8_t* R = c.rq.data() + (size_t) c.layer * c.n_expert * (c.n_embd / 2);
+    const float* S = c.rs.data() + (size_t) c.layer * c.n_expert * NB;
+    for (int e = e0; e < e1; ++e) {
+        if (stop.load(std::memory_order_relaxed)) return;
+        const uint8_t* row = R + (size_t) e * (c.n_embd / 2);
+        const float* sc = S + (size_t) e * NB;
+        for (int t = 0; t < pt; ++t) {
+            const uint8_t* x = c.xq + (size_t) t * NB * 36;
+            float acc = 0.f;
+            for (int b = 0; b < NB; ++b) {
+                const uint8_t* blk = x + (size_t) b * 36;
+                uint16_t dh;
+                std::memcpy(&dh, blk, 2);
+                float sum = 0.f;
+                for (int i = 0; i < 16; ++i) {
+                    const int lo = (int) (int8_t) (row[(size_t) b * 16 + i] & 0x0f) - 8;        // values 0..15
+                    const int hi = (int) (int8_t) ((row[(size_t) b * 16 + i] >> 4) & 0x0f) - 8;  // values 16..31
+                    sum += (float) lo * (float) (int8_t) blk[4 + i] + (float) hi * (float) (int8_t) blk[20 + i];
+                }
+                acc += sum * (sc[b] * basalt::kernels::f32_from_f16(dh));
+            }
+            c.logits[(size_t) t * c.n_expert + e] = acc;
+        }
+    }
+}
+
+// the run-time dispatch: the AVX2/FMA/F16C kernel where the CPU has them, the scalar form on an AVX-only x86
+// (an AVX2-only target function reached on a CPU without AVX2/FMA is a SIGILL), the NEON form on Arm64
+static void warm_logits(CpuWarm& c, int e0, int e1, const std::atomic<bool>& stop) {
+#if defined(BASALT_ARCH_X86)
+    static const bool avx2 = basalt::kernels::cpu::cpu_avx2_ok();
+    if (avx2) {
+        warm_logits_avx2(c, e0, e1, stop);
+        return;
+    }
+    warm_logits_scalar(c, e0, e1, stop);
+#else
+    warm_logits_neon(c, e0, e1, stop);
+#endif
+}
 
 // every token's top k (softmax weights over them), summed per predicted expert only the CPU holds; the likeliest
 void warm_select(CpuWarm& c) {

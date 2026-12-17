@@ -273,8 +273,20 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 act_quant_any(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
             else if (native)
                 native_quant_act(lay.fmt[(size_t) d.layers], x_f + (size_t) t * H, d.nact_multi.data() + (size_t) t * act_stride);
-            else
-                act_quant_q8_1(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+            else {
+                // the non-native pack's activation quantizer: act_quant_q8_1 is the AVX-512 build,
+                // act_quant_q8_1_avx2 the AVX2 one.  An AVX-only CPU has neither and this path has no scalar
+                // form: stop by name rather than an illegal instruction.
+                if (basalt::kernels::cpu::cpu_avx512_ok())
+                    act_quant_q8_1(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+                else if (basalt::kernels::cpu::cpu_avx2_ok())
+                    act_quant_q8_1_avx2(x_f + (size_t) t * H, H, d.act_multi[(size_t) t]);
+                else {
+                    d.failed = true;
+                    d.fail = "this CPU (no AVX2) cannot quantize the activations of a non-native pack";
+                    return;
+                }
+            }
         }
     }
     const auto c2 = std::chrono::steady_clock::now();

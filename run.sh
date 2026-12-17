@@ -9,12 +9,12 @@
   --expert-profile-save /root/basalt-profiles/qwen4.prof \
   --prompt-cache 16 \
   --conversation-cache-mib 16384 \
-  --conversation-cache-slots 32 \
+  --conversation-cache-slots 24 \
   --conversation-cache-disk-mib 32768 \
   --conversation-cache-min-tokens 0 \
   --conversation-cache-dir /root/basalt-3060-12gb/basalt-conversations/ \
-  --thinking-loop-tokens 128 \
-  --reasoning-budget-tokens 8192 \
+  --thinking-loop-tokens 64 \
+  --reasoning-budget-tokens 16384 \
   --vision dynamic \
   --spec 0 \
   --host 0.0.0.0 --port 8080 \

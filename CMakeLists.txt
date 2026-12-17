@@ -141,7 +141,11 @@ else()
   # -mno-avx512f keeps the file below EVEX under a global -march=native: there vpdpbssd lands on ymm16+, which
   # only its AVX10.2 form encodes, so the assembler refuses it or emits an instruction AVX-512 CPUs do not run.
   set(_isa_avxvnniint8_flags "-mavx2;-mfma;-mf16c;-mavxvnniint8;-mno-avx512f")
-  set(_isa_avx1_flags "-mavx")
+  # The AVX floor's own feature set (Strata's STRATA_ISA_FLOOR=avx pattern): SSE4.2 + AVX with AVX2, FMA and F16C
+  # explicitly off, so a -march=native build host cannot leak newer code into a file that runs on a Sandy Bridge
+  # Xeon.  SSE4.2 comes with every AVX CPU (they are the same generation), and the run-time probe only reaches these
+  # files behind cpu_avx1_ok().
+  set(_isa_avx1_flags "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
 endif()
 
 # ---- artifact -------------------------------------------------------
@@ -2212,6 +2216,21 @@ foreach(_isa avx2 avx512)
                              ggml_mxfp8_q8_0_rows=ggml_mxfp8_q8_0_rows_${_isa})
   set_target_properties(ggml_dots_${_isa} PROPERTIES C_STANDARD 11 C_EXTENSIONS ON POSITION_INDEPENDENT_CODE ON)
 endforeach()
+# The generic (no vector ISA) scalar build is the last rung: it runs on the bare x86-64 baseline, for the CPUs
+# without AVX2 (this fork's floor is AVX).  The same source compiled twice: baseline, and the AVX floor's own
+# feature set: SSE4.2 + AVX with AVX2, FMA and F16C explicitly off, so a -march=native build host cannot leak
+# newer code into a file that runs on a Sandy Bridge Xeon.
+add_library(ggml_dots_generic OBJECT src/kernels/cpu/ggml/ggml_cpu_dots_generic.c)
+target_include_directories(ggml_dots_generic PRIVATE include src/kernels/cpu/ggml)
+set_target_properties(ggml_dots_generic PROPERTIES C_STANDARD 11 C_EXTENSIONS ON POSITION_INDEPENDENT_CODE ON)
+add_library(ggml_dots_generic_avx OBJECT src/kernels/cpu/ggml/ggml_cpu_dots_generic.c)
+target_include_directories(ggml_dots_generic_avx PRIVATE include src/kernels/cpu/ggml)
+target_compile_options(ggml_dots_generic_avx PRIVATE ${_isa_avx1_flags})
+target_compile_definitions(ggml_dots_generic_avx PRIVATE
+                           ggml_get_type_traits_cpu_generic=ggml_get_type_traits_cpu_generic_avx
+                           ggml_mxfp8_q8_0_prep_generic=ggml_mxfp8_q8_0_prep_generic_avx
+                           ggml_mxfp8_q8_0_rows_generic=ggml_mxfp8_q8_0_rows_generic_avx)
+set_target_properties(ggml_dots_generic_avx PROPERTIES C_STANDARD 11 C_EXTENSIONS ON POSITION_INDEPENDENT_CODE ON)
 # part of kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
 # one-pass static linking has no cycle to resolve)
 target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
@@ -2222,10 +2241,11 @@ target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels
                                          src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/iq_avx2_vnni.cpp
                                          src/kernels/cpu/iq1_avx2.cpp
                                          src/kernels/cpu/kq_avx2.cpp
-                                         src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp
+                                         src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/q8k_avx1.cpp src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp
                                          src/kernels/cpu/exl3_cpu.cpp src/kernels/cpu/exl3_avx2.cpp
                                          src/kernels/cpu/exl3_avx512.cpp
-                                         $<TARGET_OBJECTS:ggml_dots_avx2> $<TARGET_OBJECTS:ggml_dots_avx512>)
+                                         $<TARGET_OBJECTS:ggml_dots_avx2> $<TARGET_OBJECTS:ggml_dots_avx512>
+                                         $<TARGET_OBJECTS:ggml_dots_generic> $<TARGET_OBJECTS:ggml_dots_generic_avx>)
 # the i-quant rows also use BMI2 (pdep/pext for the sign masks; cpu_avx512_ok requires it). MSVC compiles the
 # intrinsics without a switch.
 if(MSVC)
@@ -2249,6 +2269,8 @@ set_source_files_properties(src/kernels/cpu/mxfp4_avx2_vnni.cpp PROPERTIES COMPI
 set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 # the router lookahead's AVX1 dot (called behind cpu_avx1_ok)
 set_source_files_properties(src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx1_flags}")
+# the Q8_K activation quantizer's AVX floor (called behind cpu_avx1_ok && !cpu_avx2_ok)
+set_source_files_properties(src/kernels/cpu/q8k_avx1.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx1_flags}")
 # the EXL3 experts' AVX2 and AVX-512 rows (called behind cpu_avx2_ok / cpu_avx512_ok)
 set_source_files_properties(src/kernels/cpu/exl3_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 set_source_files_properties(src/kernels/cpu/exl3_avx512.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx512_flags}")

@@ -27,6 +27,7 @@ Branch **`avx-sm86-port`** based on `origin/main` (`206b1c853`), commits:
 | layer E | startup gate (`qfn_run.cpp`): no AVX → refuse; AVX-only → silent; AVX2+ → warning; old "no AVX-512" warning replaced by AVX-floor info line |
 | layer F | `cpu_warm.cpp` `warm_logits` dispatch AVX2/scalar (NEON kept); `expert_dispatch.cpp` non-native `act_quant_q8_1` guarded AVX-512/AVX2/error |
 | docs | `PORTING-NOTES.md` (host, ported layers, kernel audit table, build/verification results), `README-AVX-SM86.md`, `data/profiles/qwen4exp-40x256.prof`, `run.sh` |
+| vision | `src/models/qwen4exp/serve/qfn_engine.hpp`: `kVisMaxImages` 32 → **4096** (the upstream 0.8.0 value) — more than 32 pictures per conversation (tested: 33 images in one request) |
 
 Full kernel audit (every AVX2+ translation unit, its guard and fallback) is in **`PORTING-NOTES.md`**.
 
@@ -123,6 +124,10 @@ Notes:
 - 4 concurrent short requests: ~100–111 t/s aggregate (each ~25–30 t/s).
 - GPU util during decode: main GPU ~57–65 %, peer GPU ~5 % (peer holds experts and serves them
   over PCIe, `pcie=10–29 %`; it does not compute during decode).
+- Picture limit: `kVisMaxImages` raised 32 → 4096; a request with **33 images** and one text part
+  was accepted (prompt 399 tokens, generation ok).
+- Old conversation-cache files (`basalt-conversations/*.bcs`) written by the 32-limit build carry
+  the old running-state head size; if restoring them complains, clear that folder once.
 
 ## Known issues / notes
 

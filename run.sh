@@ -16,6 +16,6 @@
   --thinking-loop-tokens 64 \
   --reasoning-budget-tokens 16384 \
   --vision dynamic \
-  --spec 0 \
+  --spec 8 \
   --host 0.0.0.0 --port 8080 \
   --api-key 1234

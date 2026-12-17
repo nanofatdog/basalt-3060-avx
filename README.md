@@ -113,7 +113,7 @@ python3 -m venv .venv          # needs the python3.12-venv package
   --thinking-loop-tokens 64 \
   --reasoning-budget-tokens 16384 \
   --vision dynamic \
-  --spec 0 \
+  --spec 8 \
   --host 0.0.0.0 --port 8080 \
   --api-key 1234
 ```
@@ -127,8 +127,8 @@ Why these flags:
 - `--max-running 2` — slots backed by the KV pool; `--parallel` is refused for this model.
 - `--gpu 0,1 --gpu-mode peer` — the second RTX 3060 holds an expert tier; peer mode needs the
   expert profile (below).
-- `--spec 0` — **required**: MTP / speculative decoding fails with this pack on this fork (see
-  Known issues). There is no `--drafter` flag in 0.6.2.
+- `--spec 8` — MTP speculative decoding (the pack's draft head, ~60 % draft acceptance).
+  `--drafter` is not a flag in 0.6.2: MTP is auto-detected from the pack and enabled by `--spec`.
 - `--expert-profile-save` — writes what the adaptive tier learned; at start the shipped
   `data/profiles/qwen4exp-40x256.prof` is placed.
 - Conversation cache (`--conversation-cache-*`) parks idle conversations in RAM/disk so switching
@@ -151,14 +151,16 @@ Stats page: `http://127.0.0.1:8080/` (the screenshot at the top is this page).
 
 ## Performance measured
 
-On Xeon E5-2690 v2 + 2× RTX 3060, pack IQ3_XXS, `--spec 0`:
+On Xeon E5-2690 v2 + 2× RTX 3060, pack IQ3_XXS:
 
 | Setup | Prompt | Generation |
 |---|---|---|
-| 1 GPU, ctx 16384 | 27.8 tok/s | **42.7 tok/s** |
-| 2 GPU peer, ctx 16384 | 60.4 tok/s | **71.8 tok/s** |
-| 2 concurrent requests | — | ~89–93 tok/s total |
-| 4 concurrent requests | — | ~100–111 tok/s total |
+| 1 GPU, ctx 16384, `--spec 0` | 27.8 tok/s | **42.7 tok/s** |
+| 2 GPU peer, ctx 16384, `--spec 0` | 60.4 tok/s | **71.8 tok/s** |
+| 2 concurrent requests, `--spec 0` | — | ~89–93 tok/s total |
+| 4 concurrent requests, `--spec 0` | — | ~100–111 tok/s total |
+| 2 GPU peer, MTP `--spec 8` (33-token prompt) | 107.9 tok/s | **82.4 tok/s** (draft accepted 12/20 = 60 %) |
+| 1 GPU, MTP `--spec 8` (33-token prompt) | 60.9 tok/s | **60.3 tok/s** (draft accepted 11/18 = 61 %) |
 
 - GPU util during decode: main card ~57–65 %, peer card ~5 % (peer holds experts and serves them
   over PCIe, `pcie=10–29 %`; it does not compute during decode).
@@ -171,10 +173,13 @@ These numbers come from the actual run logs; `PORTING-NOTES.md` has the build/ve
 
 ## Known issues / limits
 
-- **MTP (`--spec > 0`) does not work with this pack on this fork**
-  - 2 GPU peer: `mtp: the draft head's argmax scratch does not fit`
-  - 1 GPU: `q80_mmvq_rows: unsupported shape (n_in 2048, n_out 106568)`
-  Use `--spec 0`. `--drafter` is not a flag in 0.6.2 (MTP is auto-detected from the pack).
+- **MTP (`--spec > 0`) now works with this pack** (fixed in the sm_86 port): the Q8_0 head's
+  bit-plane q80p layout only supports n_embd 2560, so this 2048-wide head stays plain Q8_0 and
+  the MTP path hit `q80_mmvq_rows: unsupported shape (n_in 2048, n_out 106568)`; the draft-head
+  proxy was also built from the wrong layout (0 % draft acceptance) and its VRAM use made the
+  peer mode fail with `mtp: the draft head's argmax scratch does not fit`. The port adds a
+  generic plain-Q8_0 row-mapped kernel (`q80_proxy.cu`) and gates the Q8_0 proxy on
+  `head_->planes()` (`mtp/head.cpp`).
 - **KV pool limit.** The pool is ~718k cells for 2 slots (not 2×512K). Two ~400k-token
   conversations at once → `the KV pool has no room for this prompt (the KV pool has no room and
   no running slot to preempt)`. Keep one big conversation at a time, reuse the same session

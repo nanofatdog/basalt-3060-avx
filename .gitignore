@@ -28,3 +28,6 @@ eval_results/
 .env
 .env.*
 .DS_Store
+
+# Runtime conversation cache
+basalt-conversations/

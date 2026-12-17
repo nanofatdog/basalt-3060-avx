@@ -1,0 +1,21 @@
+./bin/basalt serve \
+  /root/models/IQ3_XXS/Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-th-wisp35-Ada.basalt \
+  --kv int8 \
+  --max-context 524288 \
+  --max-running 4 \
+  --gpu 0,1 --gpu-mode peer \
+  --ple-io ram \
+  --ram-reserve-mib 8192 \
+  --expert-profile-save /root/basalt-profiles/qwen4.prof \
+  --prompt-cache 16 \
+  --conversation-cache-mib 16384 \
+  --conversation-cache-slots 16 \
+  --conversation-cache-disk-mib 32768 \
+  --conversation-cache-min-tokens 0 \
+  --conversation-cache-dir /root/basalt-3060-12gb/basalt-conversations/ \
+  --thinking-loop-tokens 128 \
+  --reasoning-budget-tokens 8192 \
+  --vision dynamic \
+  --spec 0 \
+  --host 0.0.0.0 --port 8080 \
+  --api-key 1234

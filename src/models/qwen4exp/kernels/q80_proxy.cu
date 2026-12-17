@@ -161,6 +161,30 @@ __global__ void __launch_bounds__(kRowWarps * WARP) q80_rows_kernel(const uint8_
     if (lane == 0) y[r] = v;
 }
 
+// A head of another width (n_embd 2048 = 64 blocks of 32, e.g.): one warp per row, the same
+// Q8_0 x Q8_1 dot as q80_rows_kernel but with the block count a runtime value instead of BPR.
+__global__ void __launch_bounds__(kRowWarps * WARP) q80_rows_generic_kernel(const uint8_t* __restrict__ w,
+                                                                             const int32_t* __restrict__ rows,
+                                                                             const Q81Block* __restrict__ x,
+                                                                             float* __restrict__ y, int n_blocks,
+                                                                             int n_out) {
+    const int lane = threadIdx.x & 31, r = (int) blockIdx.x * kRowWarps + (int) (threadIdx.x >> 5);
+    if (r >= n_out) return;
+    const int32_t id = rows != nullptr ? rows[r] : r;
+    const uint8_t* row = w + (size_t) (id < 0 ? 0 : id) * (size_t) n_blocks * 34;
+    float acc = 0.f;
+    for (int b = 0; b < n_blocks; ++b) {
+        const uint8_t* wb = row + (size_t) b * 34;   // block_q8_0: half d, then 32 int8
+        const float dw = __half2float(*reinterpret_cast<const __half*>(wb));
+        const float dx = __low2float(x[b].ds);
+        const int wi = (int) (int8_t) wb[2 + lane];
+        const int xi = (int) x[b].qs[lane];
+        acc += (float) wi * (float) xi * dw * dx;
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[r] = acc;
+}
+
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -200,12 +224,18 @@ bool q80_proxy_top1(const void* proxy, const void* q80_rows, const void* x_q8_1,
 
 void q80_mmvq_rows(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in, int n_out,
                    void* stream) {
-    if (n_in != BPR * 32 || n_out <= 0 || !weights || !rows || !x_q8_1 || !y) {
+    if (n_in <= 0 || n_in % 32 != 0 || n_out <= 0 || !weights || !x_q8_1 || !y || (n_in == BPR * 32 && !rows)) {
         basalt::log::error("basalt", "q80_mmvq_rows: unsupported shape (n_in %d, n_out %d)", n_in, n_out);
         std::exit(1);
     }
-    launch_pdl(q80_rows_kernel, dim3((unsigned) ((n_out + kRowWarps - 1) / kRowWarps)), dim3(kRowWarps * WARP), 0,
-               (cudaStream_t) stream, (const uint8_t*) weights, rows, (const Q81Block*) x_q8_1, y, n_out);
+    const unsigned grid = (unsigned) ((n_out + kRowWarps - 1) / kRowWarps);
+    if (n_in == BPR * 32) {
+        launch_pdl(q80_rows_kernel, dim3(grid), dim3(kRowWarps * WARP), 0, (cudaStream_t) stream,
+                   (const uint8_t*) weights, rows, (const Q81Block*) x_q8_1, y, n_out);
+    } else {
+        q80_rows_generic_kernel<<<grid, kRowWarps * WARP, 0, (cudaStream_t) stream>>>(
+            (const uint8_t*) weights, rows, (const Q81Block*) x_q8_1, y, n_in / 32, n_out);
+    }
     check("q80_mmvq_rows");
 }
 
